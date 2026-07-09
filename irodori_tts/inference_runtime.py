@@ -955,7 +955,7 @@ class InferenceRuntime:
                 stage_timings=stage_timings,
                 log_fn=_log,
             ),
-            torch.inference_mode(),
+            torch.no_grad(),
         ):
             t0 = _measure_start(self.model_device)
             text_ids, text_mask = self.tokenizer.batch_encode(

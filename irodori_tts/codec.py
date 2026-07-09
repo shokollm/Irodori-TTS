@@ -34,6 +34,66 @@ def unpatchify_latent(patched: torch.Tensor, patch_size: int, latent_dim: int) -
     return patched.reshape(patched.shape[0], patched.shape[1] * patch_size, latent_dim)
 
 
+def _rocm_patch_convt(model: torch.nn.Module) -> int:
+    """Patch NormConvTranspose1d.forward to bypass broken MIOpen solver.
+
+    Under HSA_OVERRIDE_GFX_VERSION=11.0.0 (gfx1100 fallback for Radeon 780M),
+    the nn.Module forward triggers a pathological MIOpen ConvTranspose solver
+    that is ~20x slower than the functional form. This replaces forward()
+    on affected modules to call F.conv_transpose1d directly.
+    """
+    import torch.nn.functional as F
+    from dacvae.nn.layers import NormConvTranspose1d
+
+    patched = 0
+    for module in model.modules():
+        if not isinstance(module, NormConvTranspose1d):
+            continue
+        stride = module.stride[0] if isinstance(module.stride, tuple) else module.stride
+        if stride <= 1:
+            continue
+
+        pad = module.padding
+        op = module.output_padding
+        ks = module.kernel_size
+        s = module.stride
+        dil = module.dilation
+        groups = module.groups
+        causal = module.causal
+        pad_mode = module.pad_mode
+
+        def _make_fn(p, op, ks, s, dil, groups, causal, pad_mode):
+            def fn(self, x):
+                y = F.conv_transpose1d(
+                    x, self.weight, self.bias,
+                    stride=s, padding=p, output_padding=op,
+                    dilation=dil, groups=groups,
+                )
+                if pad_mode != "none":
+                    p_total = self.kernel_size[0] - self.stride[0]
+                    L = y.shape[-1]
+                    if causal:
+                        y = y[..., :L - p_total]
+                    else:
+                        p_right = p_total // 2
+                        p_left = p_total - p_right
+                        y = y[..., p_left:L - p_right]
+                return y
+            return fn
+
+        module.forward = _make_fn(
+            pad, op, ks, s, dil, groups, causal, pad_mode
+        ).__get__(module, type(module))
+        patched += 1
+
+    if patched:
+        sys.stderr.write(
+            f"[codec] Patched {patched} NormConvTranspose1d"
+            " (ROCm solver workaround)\n"
+        )
+    return patched
+
+
 @dataclass
 class DACVAECodec:
     model: torch.nn.Module
@@ -74,11 +134,18 @@ class DACVAECodec:
             except Exception:
                 # Let DACVAE.load surface a clearer error if this is not a valid path/repo.
                 pass
-
-        model = DACVAE.load(location).eval().to(device)
+        model = DACVAE.load(location).eval()
+        model = model.to(device)
         if dtype is not None:
             model = model.to(dtype=dtype)
-
+        # Patch ConvTranspose forward for ROCm solver issue (AFTER to() so forward isn't reset)
+        if torch.cuda.is_available() and str(device) != "cpu":
+            try:
+                name = torch.cuda.get_device_properties(0).name
+                if "AMD" in name or "Radeon" in name:
+                    _rocm_patch_convt(model)
+            except Exception:
+                pass
         decoder = getattr(model, "decoder", None)
         if decoder is not None and hasattr(decoder, "alpha"):
             decoder.alpha = 0.0
@@ -101,7 +168,7 @@ class DACVAECodec:
         model_dtype = next(model.parameters()).dtype
         # Infer latent dimension by encoding a tiny random signal.
         dummy = torch.zeros(1, 1, 2048, device=device, dtype=model_dtype)
-        with torch.inference_mode():
+        with torch.no_grad():
             z = model.encode(dummy)  # (B, D, T)
         return cls(
             model=model,
@@ -173,7 +240,7 @@ class DACVAECodec:
             )
         return normalized
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def encode_waveform(
         self,
         waveform: torch.Tensor,
@@ -253,7 +320,7 @@ class DACVAECodec:
             encoded = self.model.encode(waveform)  # (B, D, T)
         return encoded.transpose(1, 2).contiguous()  # (B, T, D)
 
-    @torch.inference_mode()
+    @torch.no_grad()
     def decode_latent(self, latent: torch.Tensor) -> torch.Tensor:
         """
         Input:
